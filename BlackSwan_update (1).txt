@@ -1,0 +1,327 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Black Swan | VPN — обновление программы (без переустановки). Запуск: bash ~/storage/downloads/BlackSwan_update.txt
+mkdir -p "$HOME/.blackswan"
+cat > "$HOME/.blackswan/blackswan.py" <<'BSEOF'
+#!/usr/bin/env python3
+"""
+Black Swan | VPN — софт для Termux: собирает подписку и проверяет конфиги по-настоящему (через xray).
+Установка (один раз):
+    pkg install -y python curl xray
+    cd ~/storage/downloads && cp blackswan.py $PREFIX/bin/blackswan && chmod +x $PREFIX/bin/blackswan
+Запуск:  blackswan            (меню)
+         blackswan build      (собрать подписку, 20 рабочих серверов → Sub.txt)
+         blackswan auto [часы]  (пересобирать подписку по кругу)
+         blackswan check ФАЙЛ_ИЛИ_ССЫЛКА   (проверить чужие конфиги → Sub_checked.txt)
+ВАЖНО: на время проверки VPN нужно ВЫКЛЮЧИТЬ.
+"""
+import sys, os, re, json, time, socket, shutil, base64, random, subprocess, tempfile, urllib.parse as up, urllib.request as ur
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+TITLE = "Black Swan | VPN"
+OUT_BUILD, OUT_CHECK = "Sub.txt", "Sub_checked.txt"
+MIN_KBPS = 100   # медленнее ~0.8 Мбит/с — выкидываем
+MAX_SERVERS, MAX_PER_COUNTRY, TEST_LIMIT, THREADS = 20, 4, 600, 12
+BATCH, PER_SOURCE = 60, 400   # проверяем пачками по BATCH; из огромных списков берём случайные PER_SOURCE строк
+STOP = [False]
+OFFLINE = "--offline" in sys.argv
+OUTDIR = os.path.expanduser("~/storage/downloads")
+if not os.path.isdir(OUTDIR): OUTDIR = os.getcwd()
+
+RAW = ["https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/",
+       "https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/"]
+FILES = ["BLACK_VLESS_RUS_mobile.txt", "BLACK_VLESS_RUS.txt",
+         "Vless-Reality-White-Lists-Rus-Mobile.txt", "Vless-Reality-White-Lists-Rus-Mobile-2.txt",
+         "WHITE-CIDR-RU-checked.txt"]
+# публичные бесплатные списки с GitHub (скачиваются каждый раз заново, рабочие отбирает проверка через xray)
+EXTRA_URLS = [
+    "https://raw.githubusercontent.com/kort0881/vpn-checker-backend/main/checked/RU_Best/ru_white_part3.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt",
+    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vless.txt",
+    "https://raw.githubusercontent.com/kasesm/Free-Config/refs/heads/main/vless_raw.txt",
+    "https://raw.githubusercontent.com/Delta-Kronecker/V2ray-Config/refs/heads/main/config/protocols/vless.txt",
+    "https://raw.githubusercontent.com/iboxz/free-v2ray-collector/main/main/reality",
+    "https://raw.githubusercontent.com/yebekhe/TelegramV2rayCollector/main/sub/normal/reality",
+]   # свои ссылки на списки можно дописать сюда
+FPS = {"chrome","firefox","safari","ios","android","edge","360","qq","random","randomized"}
+
+def get(url, t=25):
+    return ur.urlopen(ur.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=t).read().decode("utf-8", "ignore")
+
+def expand(text):
+    t = text.strip()
+    if "vless://" not in t[:300] and re.fullmatch(r"[A-Za-z0-9+/=\s]+", t or "x"):
+        try: t = base64.b64decode(t + "=" * (-len(t) % 4)).decode("utf-8", "ignore")
+        except Exception: pass
+    return [l.strip() for l in t.splitlines() if l.strip().startswith("vless://")]
+
+def fetch_list(url):
+    L = expand(get(url))
+    return random.sample(L, PER_SOURCE) if len(L) > PER_SOURCE else L
+
+def read_source(src):
+    return expand(get(src) if src.startswith("http") else open(os.path.expanduser(src), encoding="utf-8").read())
+
+def parse(l):
+    u = up.urlsplit(l); q = dict(up.parse_qsl(u.query))
+    return (u, q) if (u.hostname and u.port and u.username) else None
+
+def key(u, q):
+    return (u.username, u.hostname.lower(), u.port, q.get("type","tcp"), q.get("security","none"),
+            q.get("sni") or q.get("host") or "", q.get("path") or q.get("serviceName") or "", q.get("pbk") or "")
+
+def outbound(u, q):
+    net = q.get("type", "tcp"); net = "tcp" if net in ("raw", "") else net
+    sec = q.get("security", "none")
+    user = {"id": up.unquote(u.username), "encryption": q.get("encryption") or "none"}
+    if q.get("flow"): user["flow"] = q["flow"]
+    ss = {"network": net, "security": sec}
+    fp = q.get("fp") if q.get("fp") in FPS else "chrome"
+    sni = q.get("sni") or q.get("host") or u.hostname
+    if sec == "tls":
+        t = {"serverName": sni, "fingerprint": fp}
+        if q.get("alpn"): t["alpn"] = q["alpn"].split(",")
+        if q.get("allowInsecure") == "1" or q.get("insecure") == "1": t["allowInsecure"] = True
+        ss["tlsSettings"] = t
+    elif sec == "reality":
+        ss["realitySettings"] = {"serverName": sni, "fingerprint": fp, "publicKey": q.get("pbk", ""),
+                                 "shortId": q.get("sid", ""), "spiderX": q.get("spx", "")}
+    if net == "ws": ss["wsSettings"] = {"path": q.get("path", "/"), "headers": {"Host": q.get("host") or sni}}
+    elif net == "grpc": ss["grpcSettings"] = {"serviceName": q.get("serviceName", ""), "multiMode": q.get("mode") == "multi"}
+    elif net == "xhttp": ss["xhttpSettings"] = {"path": q.get("path", "/"), "host": q.get("host") or "", "mode": q.get("mode") or "auto"}
+    elif net == "httpupgrade": ss["httpupgradeSettings"] = {"path": q.get("path", "/"), "host": q.get("host") or ""}
+    return {"protocol": "vless", "tag": "p",
+            "settings": {"vnext": [{"address": u.hostname, "port": u.port, "users": [user]}]}, "streamSettings": ss}
+
+def xconf(u, q, port):
+    return {"log": {"loglevel": "none"},
+            "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
+            "outbounds": [outbound(u, q)]}
+
+def tcp_ok(h, p, t=4):
+    try:
+        t0 = time.perf_counter(); socket.create_connection((h, p), timeout=t).close()
+        return int((time.perf_counter() - t0) * 1000)
+    except Exception:
+        return None
+
+def curl(port, url, t=6):
+    try:
+        r = subprocess.run(["curl", "-s", "-o", os.devnull, "-w", "%{http_code} %{time_total}",
+                            "-x", f"socks5h://127.0.0.1:{port}", "--max-time", str(t), url],
+                           capture_output=True, text=True, timeout=t + 3)
+        c, tt = r.stdout.split(); return int(c), float(tt) * 1000
+    except Exception:
+        return 0, 0
+
+def speed(port):
+    try:
+        r = subprocess.run(["curl", "-s", "-o", os.devnull, "-w", "%{http_code} %{speed_download}", "-x", f"socks5h://127.0.0.1:{port}",
+                            "--max-time", "8", "https://speed.cloudflare.com/__down?bytes=1500000"],
+                           capture_output=True, text=True, timeout=14)
+        c, sp = r.stdout.split(); return int(float(sp) / 1024) if c == "200" else 0
+    except Exception:
+        return 0
+
+def exit_geo(port):
+    """Страна, из которой реально выходит трафик через этот сервер (а не где стоит CDN)."""
+    try:
+        r = subprocess.run(["curl", "-s", "-x", f"socks5h://127.0.0.1:{port}", "--max-time", "6",
+                            "http://ip-api.com/json/?fields=status,countryCode,country&lang=ru"],
+                           capture_output=True, text=True, timeout=9)
+        d = json.loads(r.stdout)
+        if d.get("status") == "success": return d["countryCode"], d["country"]
+    except Exception:
+        pass
+    return None
+
+def real_test(args):
+    idx, (l, u, q) = args
+    port = 21000 + idx
+    cfg = os.path.join(tempfile.gettempdir(), f"bs_{port}.json")
+    json.dump(xconf(u, q, port), open(cfg, "w"))
+    p = subprocess.Popen(["xray", "run", "-c", cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(30):
+            if p.poll() is not None: return idx, None
+            if tcp_ok("127.0.0.1", port, 0.2) is not None: break
+            time.sleep(0.1)
+        c1, t1 = curl(port, "https://www.gstatic.com/generate_204")
+        if c1 not in (204, 200):
+            time.sleep(0.5); c1, t1 = curl(port, "https://www.gstatic.com/generate_204")   # вторая попытка
+            if c1 not in (204, 200): return idx, None
+        c2, t2 = curl(port, "https://www.gstatic.com/generate_204")
+        ms = int(min(t1, t2 if c2 in (204, 200) else t1))
+        c3, _ = curl(port, "https://api.telegram.org")
+        kb = speed(port)
+        if kb < MIN_KBPS: return idx, None                      # живой, но слишком медленный
+        return idx, (ms, c3 in (200, 301, 302, 403, 404), kb, exit_geo(port))
+    finally:
+        p.kill()
+        try: os.remove(cfg)
+        except OSError: pass
+
+def need_tools():
+    if not shutil.which("xray") or not shutil.which("curl"):
+        sys.exit("Нет xray/curl. Выполните: pkg install -y xray curl  и запустите снова.")
+
+def run_all(cand):
+    """Параллельная проверка с прогрессом. Ctrl+C = остановить и взять то, что уже проверено."""
+    print(f"Реальная проверка {len(cand)} серверов: связь, скорость, Telegram.")
+    print("VPN должен быть выключен. Это займёт несколько минут, Ctrl+C — остановить и взять готовое.")
+    res, done, okc = {}, 0, 0
+    ex = ThreadPoolExecutor(THREADS)
+    futs = [ex.submit(real_test, (i, c)) for i, c in enumerate(cand)]
+    try:
+        for f in as_completed(futs):
+            i, r = f.result(); res[i] = r; done += 1; okc += bool(r)
+            print(f"\r  проверено {done}/{len(cand)} · рабочих {okc}   ", end="", flush=True)
+    except KeyboardInterrupt:
+        STOP[0] = True
+        print("\nОстановлено, беру что успело проверится (ждём пару секунд)...")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    print()
+    return res
+
+def run_tests(cand):
+    out = run_all(cand)
+    return [(cand[i], r) for i, r in out.items() if r]
+
+def run_batches(cand, want):
+    """Проверяет пачками, пока не наберётся want рабочих или не кончатся кандидаты."""
+    good = []
+    for i in range(0, len(cand), BATCH):
+        part = cand[i:i + BATCH]
+        print(f"\nПачка {i // BATCH + 1}: серверы {i + 1}–{i + len(part)} из {len(cand)}")
+        good += run_tests(part)
+        print(f"Рабочих всего: {len(good)} (нужно {want})")
+        if len(good) >= want or STOP[0]: break
+    return good
+
+def geo(hosts):
+    ips = {}
+    for h in hosts:
+        try: ips[h] = socket.gethostbyname(h)
+        except Exception: ips[h] = None
+    res, uniq = {}, sorted({v for v in ips.values() if v})
+    for i in range(0, len(uniq), 100):
+        try:
+            body = json.dumps([{"query": ip, "fields": "status,country,countryCode,query", "lang": "ru"} for ip in uniq[i:i+100]]).encode()
+            req = ur.Request("http://ip-api.com/batch", data=body, headers={"Content-Type": "application/json"})
+            for r in json.loads(ur.urlopen(req, timeout=20).read()):
+                if r.get("status") == "success": res[r["query"]] = (r["countryCode"], r["country"])
+        except Exception as e:
+            print("Определение страны не удалось:", e)
+    return {h: res.get(ip) for h, ip in ips.items()}
+
+def flag(cc): return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc.upper())
+
+def dedupe(raw, allow_plain=False):
+    seen, cand = set(), []
+    for l in raw:
+        pr = parse(l)
+        if not pr: continue
+        u, q = pr
+        if not allow_plain and q.get("security", "none") == "none": continue
+        k = key(u, q)
+        if k not in seen: seen.add(k); cand.append((l, u, q))
+    return cand
+
+def save(path, lines):
+    open(path, "w", encoding="utf-8").write("\n".join([f"#profile-title: {TITLE}", "#profile-update-interval: 6"] + lines) + "\n")
+
+def build():
+    raw = []
+    for f in ("sub.txt", "sub_30.txt", "sub_checked.txt", "black_swan.txt", OUT_BUILD):
+        p = os.path.join(OUTDIR, f)
+        if os.path.exists(p): raw += read_source(p)
+    if not OFFLINE:
+        for f in FILES:
+            for base in RAW:
+                try: raw += expand(get(base + f)); print("скачан", f); break
+                except Exception as e: print("не вышло", base + f, type(e).__name__)
+        for u in EXTRA_URLS:
+            try: raw += fetch_list(u); print("скачан", u.split("/")[4] + "/" + u.split("/")[-1])
+            except Exception as e: print("не вышло", u.split("/")[4], type(e).__name__)
+    cand = dedupe(raw)
+    print("строк:", len(raw), "| уникальных:", len(cand))
+    with ThreadPoolExecutor(32) as ex: tcp = list(ex.map(lambda c: tcp_ok(c[1].hostname, c[1].port), cand))
+    cand = [c for c, t in sorted(((c, t) for c, t in zip(cand, tcp) if t is not None), key=lambda x: x[1])][:TEST_LIMIT]
+    print("отвечают по TCP:", len(cand))
+    if OFFLINE:
+        for c in cand: json.dumps(xconf(c[1], c[2], 1))
+        return print("offline: конфиги собираются без ошибок")
+    need_tools()
+    good = run_batches(cand, MAX_SERVERS * 2)
+    print("\nРеально работают:", len(good))
+    if not good: sys.exit("Ни один сервер не прошёл. Проверьте, что VPN выключен.")
+    good.sort(key=lambda x: (not x[1][1], x[1][0]))        # сначала с Telegram, потом по пингу
+    g = geo({c[1].hostname for c, _ in good})              # запасной вариант, если страну выхода не определили
+    picked, used = [], set()
+    for cap in (MAX_PER_COUNTRY, 999):                     # сначала разные страны, потом добираем до нужного числа
+        for i, ((l, u, q), r) in enumerate(good):
+            if i in used or len(picked) >= MAX_SERVERS: continue
+            cc, name = r[3] or g.get(u.hostname) or ("UN", "Неизвестно")
+            if sum(1 for p in picked if p[0] == cc) >= cap: continue
+            used.add(i); picked.append((cc, name, l, r))
+    cnt, final = {}, []
+    for cc, name, l, (ms, tg, kb, _) in picked:
+        cnt[cc] = cnt.get(cc, 0) + 1
+        label = f"{flag(cc) if cc != 'UN' else '🌐'} {name} {cnt[cc]:02d}"
+        final.append((l.split("#")[0] + "#" + up.quote(label), label, ms, tg, kb))
+    out = os.path.join(OUTDIR, OUT_BUILD)
+    save(out, [f[0] for f in final])
+    for _, label, ms, tg, kb in final: print(f"{label:<28} {ms:>5} ms {kb:>6} КБ/с  Telegram: {'да' if tg else 'нет'}")
+    print(f"\nГотово: {len(final)} серверов → {out}")
+    if len(final) < MAX_SERVERS: print(f"Нашлось {len(final)} из {MAX_SERVERS}: запустите ещё раз (VPN выключен) — старые рабочие сохранятся и добавятся новые.")
+
+def check(src):
+    try: raw = read_source(src)
+    except Exception as e: sys.exit(f"Не удалось прочитать {src}: {e}")
+    cand = dedupe(raw, allow_plain=True)
+    print("Найдено серверов:", len(cand))
+    if OFFLINE: return print("offline ok")
+    need_tools()
+    res = run_all(cand)
+    ok = []
+    for i, c in enumerate(cand):
+        name = up.unquote(c[0].split("#")[-1]) if "#" in c[0] else c[1].hostname
+        r = res.get(i)
+        if i not in res: continue
+        print(f"{'OK  ' if r else 'DEAD'} {str(r[0]) + ' ms' if r else '-':>8} {str(r[2]) + ' КБ/с' if r else '':>10}  TG:{'да ' if r and r[1] else 'нет'}  {name}")
+        if r: ok.append((not r[1], r[0], c[0]))
+    ok.sort()
+    path = os.path.join(OUTDIR, OUT_CHECK)
+    save(path, [x[2] for x in ok])
+    print(f"\nРабочих: {len(ok)} из {len(cand)} → {path}")
+
+def auto(hours=6):
+    if shutil.which("termux-wake-lock"): subprocess.run(["termux-wake-lock"])
+    while True:
+        try: build()
+        except SystemExit as e: print(e)
+        print(f"Следующее обновление через {hours} ч. Остановить: Ctrl+C"); time.sleep(hours * 3600)
+
+def menu():
+    while True:
+        print(f"\n=== {TITLE} ===\n1) Собрать подписку (до {MAX_SERVERS} рабочих серверов)\n2) Проверить свой файл или ссылку\n3) Автообновление подписки каждые 6 часов\n0) Выход")
+        c = input("> ").strip()
+        if c == "1": build()
+        elif c == "2": check(input("Файл или ссылка: ").strip())
+        elif c == "3": auto()
+        elif c == "0": break
+
+if __name__ == "__main__":
+    a = [x for x in sys.argv[1:] if not x.startswith("--")]
+    if not a: menu()
+    elif a[0] == "build": build()
+    elif a[0] == "auto": auto(int(a[1]) if len(a) > 1 else 6)
+    elif a[0] == "check" and len(a) > 1: check(a[1])
+    else: print(__doc__)
+BSEOF
+printf '#!/data/data/com.termux/files/usr/bin/sh\nexec python3 "$HOME/.blackswan/blackswan.py" "$@"\n' > "$PREFIX/bin/blackswan"
+chmod +x "$PREFIX/bin/blackswan"
+echo "Обновлено. ВЫКЛЮЧИТЕ VPN и нажмите Enter — начнём сборку."
+read -r _
+blackswan build
